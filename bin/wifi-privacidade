@@ -141,6 +141,7 @@ escrever_nm_conf() {
 
 [main]
 dns=none
+systemd-resolved=false
 
 [connectivity]
 enabled=false
