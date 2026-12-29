@@ -3,14 +3,35 @@
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import threading
 
-import gi
+try:
+    import gi
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, GLib, Gtk
+except (ImportError, ValueError) as exc:
+    msg = (
+        "Dependencias graficas ausentes (GTK 4, Libadwaita ou PyGObject).\n"
+        f"Detalhe: {exc}\n\n"
+        "Instale os pacotes da sua distribuicao:\n"
+        "  Fedora:   sudo dnf install python3-gobject gtk4 libadwaita\n"
+        "  Ubuntu:   sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1\n"
+        "  Arch:     sudo pacman -S python-gobject gtk4 libadwaita\n"
+        "  openSUSE: sudo zypper install python3-gobject gtk4 typelib-1_0-Adw-1\n\n"
+        "O comando de terminal 'sudo wifi-privacidade ativar' funciona mesmo sem a interface grafica."
+    )
+    print(msg, file=sys.stderr)
+    if shutil.which("notify-send"):
+        subprocess.run(
+            ["notify-send", "Wi-Fi Privacidade", "Faltam pacotes GTK4/Libadwaita. Veja o README ou use o terminal."],
+            check=False,
+        )
+    raise SystemExit(1)
 
 NM_CONF = "/etc/NetworkManager/conf.d/99-wifi-privacy.conf"
 
@@ -19,8 +40,7 @@ def resolve_backend_path() -> str:
     installed = "/usr/local/bin/wifi-privacidade"
     if os.path.isfile(installed):
         return installed
-    sibling = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wifi-privacidade")
-    return sibling
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "wifi-privacidade")
 
 
 SCRIPT_PATH = resolve_backend_path()
@@ -32,6 +52,54 @@ def run_cmd(cmd: list[str]) -> str:
         return res.stdout.strip()
     except Exception:
         return ""
+
+
+def service_active(unit: str) -> bool:
+    try:
+        return (
+            subprocess.run(
+                ["systemctl", "is-active", "--quiet", unit],
+                capture_output=True,
+                timeout=5,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        return False
+
+
+def check_firewall_status() -> tuple[str, bool]:
+    if shutil.which("firewall-cmd") and service_active("firewalld"):
+        fw_zone = run_cmd(["firewall-cmd", "--get-default-zone"]) or "indisponivel"
+        fw_ok = fw_zone == "drop"
+        desc = (
+            "firewalld na zona drop (ignora conexoes de entrada e pings)"
+            if fw_ok
+            else f"firewalld na zona {fw_zone}"
+        )
+        return desc, fw_ok
+
+    if shutil.which("ufw"):
+        enabled = False
+        policy = ""
+        try:
+            with open("/etc/ufw/ufw.conf", "r", encoding="utf-8") as fh:
+                enabled = bool(re.search(r"^ENABLED=yes\b", fh.read(), re.MULTILINE))
+        except Exception:
+            pass
+        try:
+            with open("/etc/default/ufw", "r", encoding="utf-8") as fh:
+                match = re.search(r'^DEFAULT_INPUT_POLICY="([^"]+)"', fh.read(), re.MULTILINE)
+                if match:
+                    policy = match.group(1)
+        except Exception:
+            pass
+        if enabled:
+            fw_ok = policy.upper() in ("DROP", "REJECT", "")
+            return f"ufw ativo (entrada: {policy or 'DROP'})", fw_ok
+        return "ufw inativo", False
+
+    return "Nenhum firewall suportado detectado (firewalld/ufw)", False
 
 
 def collect_status() -> dict:
@@ -56,17 +124,27 @@ def collect_status() -> dict:
     mac_desc = "Placa Wi-Fi nao encontrada"
     if wifi_dev:
         cur_mac = ""
+        assign_type = "0"
         try:
             with open(f"/sys/class/net/{wifi_dev}/address", "r", encoding="utf-8") as fh:
                 cur_mac = fh.read().strip()
         except Exception:
             pass
-        perm_match = re.search(
-            r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
-            run_cmd(["ethtool", "-P", wifi_dev]),
-        )
-        perm_mac = perm_match.group(0) if perm_match else ""
-        if cur_mac and perm_mac and cur_mac.lower() != perm_mac.lower():
+        try:
+            with open(f"/sys/class/net/{wifi_dev}/addr_assign_type", "r", encoding="utf-8") as fh:
+                assign_type = fh.read().strip()
+        except Exception:
+            pass
+
+        perm_mac = ""
+        if shutil.which("ethtool"):
+            perm_match = re.search(
+                r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
+                run_cmd(["ethtool", "-P", wifi_dev]),
+            )
+            perm_mac = perm_match.group(0) if perm_match else ""
+
+        if cur_mac and ((perm_mac and cur_mac.lower() != perm_mac.lower()) or assign_type in ("1", "3")):
             mac_ok = True
             mac_desc = f"{cur_mac} (aleatorio)"
         elif cur_mac:
@@ -80,25 +158,14 @@ def collect_status() -> dict:
         else f"Hostname atual: {hn}"
     )
 
-    try:
-        avahi_active = (
-            subprocess.run(
-                ["systemctl", "is-active", "--quiet", "avahi-daemon.service"],
-                capture_output=True,
-                timeout=5,
-            ).returncode
-            == 0
-        )
-    except Exception:
-        avahi_active = False
-
+    avahi_active = service_active("avahi-daemon.service")
     resolved_out = run_cmd(["resolvectl", "status"])
     proto_line = ""
     for line in resolved_out.splitlines():
         if "Protocols:" in line:
             proto_line = line
             break
-    llmnr_off = "-LLMNR" in proto_line
+    llmnr_off = ("-LLMNR" in proto_line) or (not resolved_out)
     local_ok = (not avahi_active) and llmnr_off
     if local_ok:
         local_desc = "Avahi e LLMNR desativados"
@@ -110,13 +177,7 @@ def collect_status() -> dict:
             ativos.append("LLMNR")
         local_desc = f"Ativos: {', '.join(ativos)}"
 
-    fw_zone = run_cmd(["firewall-cmd", "--get-default-zone"]) or "indisponivel"
-    fw_ok = fw_zone == "drop"
-    fw_desc = (
-        "Zona drop (ignora conexoes de entrada e pings)"
-        if fw_ok
-        else f"Zona {fw_zone}"
-    )
+    fw_desc, fw_ok = check_firewall_status()
 
     dot_strict = "+DNSOverTLS" in proto_line
     dot_opp = "DNSOverTLS=opportunistic" in proto_line
@@ -126,6 +187,9 @@ def collect_status() -> dict:
     elif dot_opp:
         dns_ok = False
         dns_desc = "Modo portal (DNS da rede liberado temporariamente)"
+    elif not resolved_out:
+        dns_ok = False
+        dns_desc = "systemd-resolved indisponivel"
     else:
         dns_ok = False
         dns_desc = "Inativo (usando DNS da rede)"
@@ -267,7 +331,7 @@ class WifiPrivacyWindow(Adw.ApplicationWindow):
         mode = data["mode"]
         if mode == "ativo":
             self.mode_row.set_title("Modo Wi-Fi Publico ativo")
-            self.mode_row.set_subtitle("MAC aleatorio, sem hostname no DHCP, DNS criptografado e firewall em drop.")
+            self.mode_row.set_subtitle("MAC aleatorio, sem hostname no DHCP, DNS criptografado e firewall bloqueado.")
             self.mode_icon.set_from_icon_name("security-high-symbolic")
             self.btn_ativar.remove_css_class("suggested-action")
             self.btn_reverter.add_css_class("destructive-action")

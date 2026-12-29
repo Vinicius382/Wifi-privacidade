@@ -21,8 +21,24 @@ listar_interfaces() {
     ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 != "lo" && $2 != "") print $2}'
 }
 
-firewalld_ativo() {
-    command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null
+detectar_firewall() {
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        echo "firewalld"
+    elif command -v ufw >/dev/null 2>&1; then
+        echo "ufw"
+    else
+        echo "none"
+    fi
+}
+
+ufw_ativo_sem_root() {
+    [[ -f /etc/ufw/ufw.conf ]] && grep -qE '^ENABLED=yes\b' /etc/ufw/ufw.conf 2>/dev/null
+}
+
+ufw_politica_entrada_sem_root() {
+    if [[ -f /etc/default/ufw ]]; then
+        grep -m1 '^DEFAULT_INPUT_POLICY=' /etc/default/ufw 2>/dev/null | cut -d'"' -f2 || true
+    fi
 }
 
 salvar_estado_original() {
@@ -33,15 +49,30 @@ salvar_estado_original() {
     mkdir -p "${STATE_DIR}"
     chmod 700 "${STATE_DIR}"
 
-    local orig_hostname orig_fw_zone orig_avahi_sock orig_avahi_svc
+    local orig_hostname orig_fw_backend orig_fw_zone orig_ufw_active orig_ufw_incoming
+    local orig_avahi_sock orig_avahi_svc
     local orig_tcp_ts orig_icmp orig_v6_all orig_v6_def
 
     orig_hostname="$(hostnamectl --static 2>/dev/null || true)"
-    if firewalld_ativo; then
+    orig_fw_backend="$(detectar_firewall)"
+    orig_fw_zone=""
+    orig_ufw_active="no"
+    orig_ufw_incoming="deny"
+
+    if [[ "${orig_fw_backend}" == "firewalld" ]]; then
         orig_fw_zone="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
-    else
-        orig_fw_zone=""
+    elif [[ "${orig_fw_backend}" == "ufw" ]]; then
+        if ufw status 2>/dev/null | head -n1 | grep -qi 'active'; then
+            orig_ufw_active="yes"
+        fi
+        local policy
+        policy="$(ufw status verbose 2>/dev/null | awk '/^Default:/ {print tolower($2)}' || true)"
+        case "${policy}" in
+            allow|deny|reject) orig_ufw_incoming="${policy}" ;;
+            *) orig_ufw_incoming="deny" ;;
+        esac
     fi
+
     orig_avahi_sock="$(systemctl is-enabled avahi-daemon.socket 2>/dev/null || echo 'disabled')"
     orig_avahi_svc="$(systemctl is-enabled avahi-daemon.service 2>/dev/null || echo 'disabled')"
     orig_tcp_ts="$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo '1')"
@@ -51,7 +82,10 @@ salvar_estado_original() {
 
     cat > "${STATE_FILE}" <<EOF
 ORIG_STATIC_HOSTNAME=${orig_hostname}
+ORIG_FW_BACKEND=${orig_fw_backend}
 ORIG_FW_ZONE=${orig_fw_zone}
+ORIG_UFW_ACTIVE=${orig_ufw_active}
+ORIG_UFW_INCOMING=${orig_ufw_incoming}
 ORIG_AVAHI_SOCKET=${orig_avahi_sock}
 ORIG_AVAHI_SERVICE=${orig_avahi_svc}
 ORIG_TCP_TIMESTAMPS=${orig_tcp_ts}
@@ -215,11 +249,17 @@ aplicar_protecoes_base() {
     systemctl disable --now avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
     systemctl mask avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
 
-    if firewalld_ativo; then
+    local fw_backend
+    fw_backend="$(detectar_firewall)"
+    if [[ "${fw_backend}" == "firewalld" ]]; then
         echo "Alterando firewalld para a zona drop..."
         firewall-cmd --set-default-zone=drop >/dev/null
+    elif [[ "${fw_backend}" == "ufw" ]]; then
+        echo "Ativando ufw com bloqueio de conexoes de entrada..."
+        ufw default deny incoming >/dev/null
+        ufw --force enable >/dev/null
     else
-        echo "Aviso: firewalld nao esta ativo; ajuste de firewall ignorado."
+        echo "Aviso: nenhum firewall suportado (firewalld ou ufw) encontrado; ajuste ignorado."
     fi
 
     echo "Aplicando configuracoes de kernel (sysctl)..."
@@ -236,24 +276,29 @@ ativar() {
     echo "Configurando NetworkManager..."
     escrever_nm_conf "strict"
 
-    echo "Configurando systemd-resolved (DNS-over-TLS)..."
-    escrever_resolved_conf "strict"
+    if systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+        echo "Configurando systemd-resolved (DNS-over-TLS)..."
+        escrever_resolved_conf "strict"
+    else
+        echo "Aviso: systemd-resolved nao encontrado; ajuste de DNS-over-TLS ignorado."
+    fi
 
     aplicar_protecoes_base
 
     echo "Reiniciando servicos de rede..."
     systemctl restart NetworkManager
-    systemctl restart systemd-resolved
-
-    local iface
-    for iface in $(listar_interfaces); do
-        resolvectl revert "${iface}" >/dev/null 2>&1 || true
-    done
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
+        systemctl restart systemd-resolved || true
+        local iface
+        for iface in $(listar_interfaces); do
+            resolvectl revert "${iface}" >/dev/null 2>&1 || true
+        done
+    fi
 
     sleep 1
     reconectar_wifi_se_ativo "${active_wifi_uuid}"
 
-    if resolvectl query --cache=no example.com >/dev/null 2>&1; then
+    if command -v resolvectl >/dev/null 2>&1 && resolvectl query --cache=no example.com >/dev/null 2>&1; then
         echo "DNS criptografado respondendo normalmente."
     else
         echo "Aviso: teste de DNS nao respondeu (normal se estiver sem acesso a internet)."
@@ -272,10 +317,14 @@ portal() {
 
     echo "Ativando modo portal (DNS da rede liberado temporariamente)..."
     escrever_nm_conf "portal"
-    escrever_resolved_conf "portal"
+    if systemctl list-unit-files systemd-resolved.service >/dev/null 2>&1; then
+        escrever_resolved_conf "portal"
+    fi
     aplicar_protecoes_base
 
-    systemctl restart systemd-resolved
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
+        systemctl restart systemd-resolved || true
+    fi
     systemctl restart NetworkManager
     sleep 1
     reconectar_wifi_se_ativo "${active_wifi_uuid}"
@@ -290,11 +339,15 @@ reverter() {
     local active_wifi_uuid
     active_wifi_uuid="$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}' || true)"
 
-    local orig_hostname orig_fw_zone orig_avahi_sock orig_avahi_svc
+    local orig_hostname orig_fw_backend orig_fw_zone orig_ufw_active orig_ufw_incoming
+    local orig_avahi_sock orig_avahi_svc
     local orig_tcp_ts orig_icmp orig_v6_all orig_v6_def
 
     orig_hostname="$(ler_estado ORIG_STATIC_HOSTNAME "")"
+    orig_fw_backend="$(ler_estado ORIG_FW_BACKEND "$(detectar_firewall)")"
     orig_fw_zone="$(ler_estado ORIG_FW_ZONE "FedoraWorkstation")"
+    orig_ufw_active="$(ler_estado ORIG_UFW_ACTIVE "no")"
+    orig_ufw_incoming="$(ler_estado ORIG_UFW_INCOMING "deny")"
     orig_avahi_sock="$(ler_estado ORIG_AVAHI_SOCKET "enabled")"
     orig_avahi_svc="$(ler_estado ORIG_AVAHI_SERVICE "enabled")"
     orig_tcp_ts="$(ler_estado ORIG_TCP_TIMESTAMPS "1")"
@@ -315,8 +368,13 @@ reverter() {
         systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || true
     fi
 
-    if firewalld_ativo && [[ -n "${orig_fw_zone}" ]]; then
+    if [[ "${orig_fw_backend}" == "firewalld" ]] && command -v firewall-cmd >/dev/null 2>&1 && [[ -n "${orig_fw_zone}" ]]; then
         firewall-cmd --set-default-zone="${orig_fw_zone}" >/dev/null 2>&1 || true
+    elif [[ "${orig_fw_backend}" == "ufw" ]] && command -v ufw >/dev/null 2>&1; then
+        ufw default "${orig_ufw_incoming}" incoming >/dev/null 2>&1 || true
+        if [[ "${orig_ufw_active}" != "yes" ]]; then
+            ufw --force disable >/dev/null 2>&1 || true
+        fi
     fi
 
     sysctl -w "net.ipv4.tcp_timestamps=${orig_tcp_ts}" >/dev/null 2>&1 || true
@@ -332,7 +390,9 @@ reverter() {
     rm -f "${STATE_FILE}"
 
     echo "Reiniciando servicos de rede..."
-    systemctl restart systemd-resolved
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null || systemctl is-enabled --quiet systemd-resolved 2>/dev/null; then
+        systemctl restart systemd-resolved || true
+    fi
     systemctl restart NetworkManager
     sleep 1
     reconectar_wifi_se_ativo "${active_wifi_uuid}"
@@ -357,11 +417,14 @@ mostrar_status() {
     local wifi_dev
     wifi_dev="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}' || true)"
     if [[ -n "${wifi_dev}" ]]; then
-        local cur_mac perm_mac
+        local cur_mac perm_mac assign_type
         cur_mac="$(cat "/sys/class/net/${wifi_dev}/address" 2>/dev/null || echo 'desconhecido')"
-        perm_mac="$(ethtool -P "${wifi_dev}" 2>/dev/null | grep -oE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -n1 || true)"
-        perm_mac="${perm_mac:-desconhecido}"
-        if [[ "${cur_mac}" != "${perm_mac}" && "${perm_mac}" != "desconhecido" ]]; then
+        perm_mac=""
+        if command -v ethtool >/dev/null 2>&1; then
+            perm_mac="$(ethtool -P "${wifi_dev}" 2>/dev/null | grep -oE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -n1 || true)"
+        fi
+        assign_type="$(cat "/sys/class/net/${wifi_dev}/addr_assign_type" 2>/dev/null || echo '0')"
+        if [[ -n "${perm_mac}" && "${cur_mac,,}" != "${perm_mac,,}" ]] || [[ "${assign_type}" == "1" || "${assign_type}" == "3" ]]; then
             echo "  MAC (${wifi_dev})     : ${cur_mac} (aleatorio)"
         else
             echo "  MAC (${wifi_dev})     : ${cur_mac}"
@@ -378,15 +441,29 @@ mostrar_status() {
         echo "  Avahi (mDNS)   : desativado"
     fi
 
-    local fw_zone
-    fw_zone="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'indisponivel')"
-    echo "  Firewall       : zona ${fw_zone}"
+    local fw_backend
+    fw_backend="$(detectar_firewall)"
+    if [[ "${fw_backend}" == "firewalld" ]]; then
+        local fw_zone
+        fw_zone="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'indisponivel')"
+        echo "  Firewall       : firewalld (zona ${fw_zone})"
+    elif [[ "${fw_backend}" == "ufw" ]]; then
+        if ufw_ativo_sem_root; then
+            local pol
+            pol="$(ufw_politica_entrada_sem_root)"
+            echo "  Firewall       : ufw ativo (entrada: ${pol:-DROP})"
+        else
+            echo "  Firewall       : ufw inativo"
+        fi
+    else
+        echo "  Firewall       : nenhum (firewalld/ufw nao detectado)"
+    fi
 
     local dot llmnr
     dot="$(resolvectl status 2>/dev/null | grep -m1 'Protocols:' | grep -oE '([+-])?DNSOverTLS(=[a-z]+)?' || true)"
     llmnr="$(resolvectl status 2>/dev/null | grep -m1 'Protocols:' | grep -oE '([+-])?LLMNR(=[a-z]+)?' || true)"
-    echo "  DNSOverTLS     : ${dot:-desconhecido}"
-    echo "  LLMNR          : ${llmnr:-desconhecido}"
+    echo "  DNSOverTLS     : ${dot:-indisponivel}"
+    echo "  LLMNR          : ${llmnr:-indisponivel}"
 
     local ts icmp ipv6p
     ts="$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo '?')"
