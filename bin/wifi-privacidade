@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+NM_CONF="/etc/NetworkManager/conf.d/99-wifi-privacy.conf"
+RESOLVED_DIR="/etc/systemd/resolved.conf.d"
+RESOLVED_CONF="${RESOLVED_DIR}/99-wifi-privacy.conf"
+SYSCTL_CONF="/etc/sysctl.d/99-wifi-privacy.conf"
+STATE_DIR="/var/lib/wifi-privacidade"
+STATE_FILE="${STATE_DIR}/state.env"
+
+exigir_root() {
+    if [[ "${EUID}" -ne 0 ]]; then
+        echo "Erro: este comando precisa de permissao de administrador."
+        echo "Execute com sudo: sudo $0 $1"
+        exit 1
+    fi
+}
+
+listar_interfaces() {
+    ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); if ($2 != "lo" && $2 != "") print $2}'
+}
+
+firewalld_ativo() {
+    command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null
+}
+
+salvar_estado_original() {
+    if [[ -f "${STATE_FILE}" ]]; then
+        return 0
+    fi
+
+    mkdir -p "${STATE_DIR}"
+    chmod 700 "${STATE_DIR}"
+
+    local orig_hostname orig_fw_zone orig_avahi_sock orig_avahi_svc
+    local orig_tcp_ts orig_icmp orig_v6_all orig_v6_def
+
+    orig_hostname="$(hostnamectl --static 2>/dev/null || true)"
+    if firewalld_ativo; then
+        orig_fw_zone="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'public')"
+    else
+        orig_fw_zone=""
+    fi
+    orig_avahi_sock="$(systemctl is-enabled avahi-daemon.socket 2>/dev/null || echo 'disabled')"
+    orig_avahi_svc="$(systemctl is-enabled avahi-daemon.service 2>/dev/null || echo 'disabled')"
+    orig_tcp_ts="$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo '1')"
+    orig_icmp="$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || echo '0')"
+    orig_v6_all="$(sysctl -n net.ipv6.conf.all.use_tempaddr 2>/dev/null || echo '0')"
+    orig_v6_def="$(sysctl -n net.ipv6.conf.default.use_tempaddr 2>/dev/null || echo '0')"
+
+    cat > "${STATE_FILE}" <<EOF
+ORIG_STATIC_HOSTNAME=${orig_hostname}
+ORIG_FW_ZONE=${orig_fw_zone}
+ORIG_AVAHI_SOCKET=${orig_avahi_sock}
+ORIG_AVAHI_SERVICE=${orig_avahi_svc}
+ORIG_TCP_TIMESTAMPS=${orig_tcp_ts}
+ORIG_ICMP_IGNORE=${orig_icmp}
+ORIG_IPV6_TEMP_ALL=${orig_v6_all}
+ORIG_IPV6_TEMP_DEFAULT=${orig_v6_def}
+EOF
+    chmod 600 "${STATE_FILE}"
+}
+
+ler_estado() {
+    local chave="$1"
+    local padrao="$2"
+    if [[ ! -f "${STATE_FILE}" ]]; then
+        echo "${padrao}"
+        return 0
+    fi
+    local linha valor
+    linha="$(grep -m1 "^${chave}=" "${STATE_FILE}" 2>/dev/null || true)"
+    if [[ -z "${linha}" ]]; then
+        echo "${padrao}"
+    else
+        valor="${linha#*=}"
+        echo "${valor}"
+    fi
+}
+
+reconectar_wifi_se_ativo() {
+    local active_uuid="${1:-}"
+    if [[ -n "${active_uuid}" ]]; then
+        echo "Aguardando NetworkManager iniciar..."
+        local i
+        for i in 1 2 3 4 5; do
+            if nmcli general status >/dev/null 2>&1; then
+                break
+            fi
+            sleep 1
+        done
+        echo "Reconectando Wi-Fi ativo para aplicar novo MAC e DHCP..."
+        nmcli connection down "${active_uuid}" >/dev/null 2>&1 || true
+        sleep 1
+        nmcli connection up "${active_uuid}" >/dev/null 2>&1 || true
+    fi
+}
+
+escrever_nm_conf() {
+    local modo_dns="$1"
+    mkdir -p /etc/NetworkManager/conf.d
+
+    if [[ "${modo_dns}" == "strict" ]]; then
+        cat > "${NM_CONF}" <<'EOF'
+# Gerado por wifi-privacidade
+
+[main]
+dns=none
+
+[connectivity]
+enabled=false
+
+[device.99-wifi-privacy]
+match-device=type:wifi
+wifi.scan-rand-mac-address=yes
+
+[connection.99-wifi-privacy]
+match-device=type:wifi
+wifi.cloned-mac-address=random
+connection.stable-id=${RANDOM}
+ipv4.dhcp-send-hostname=0
+ipv6.dhcp-send-hostname=0
+ipv4.dhcp-client-id=mac
+ipv6.dhcp-duid=ll
+ipv4.dhcp-iaid=stable
+ipv6.dhcp-iaid=stable
+ipv4.dhcp-send-release=0
+ipv6.dhcp-send-release=0
+ipv6.addr-gen-mode=stable-privacy
+ipv6.ip6-privacy=2
+connection.llmnr=0
+connection.mdns=0
+EOF
+    else
+        cat > "${NM_CONF}" <<'EOF'
+# Gerado por wifi-privacidade (modo portal)
+
+[connectivity]
+enabled=false
+
+[device.99-wifi-privacy]
+match-device=type:wifi
+wifi.scan-rand-mac-address=yes
+
+[connection.99-wifi-privacy]
+match-device=type:wifi
+wifi.cloned-mac-address=random
+connection.stable-id=${RANDOM}
+ipv4.dhcp-send-hostname=0
+ipv6.dhcp-send-hostname=0
+ipv4.dhcp-client-id=mac
+ipv6.dhcp-duid=ll
+ipv4.dhcp-iaid=stable
+ipv6.dhcp-iaid=stable
+ipv4.dhcp-send-release=0
+ipv6.dhcp-send-release=0
+ipv6.addr-gen-mode=stable-privacy
+ipv6.ip6-privacy=2
+connection.llmnr=0
+connection.mdns=0
+EOF
+    fi
+    chmod 644 "${NM_CONF}"
+}
+
+escrever_resolved_conf() {
+    local modo_dns="$1"
+    mkdir -p "${RESOLVED_DIR}"
+
+    if [[ "${modo_dns}" == "strict" ]]; then
+        cat > "${RESOLVED_CONF}" <<'EOF'
+# Gerado por wifi-privacidade
+[Resolve]
+DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 2620:fe::fe#dns.quad9.net 2620:fe::9#dns.quad9.net
+FallbackDNS=1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com 2606:4700:4700::1111#cloudflare-dns.com 2606:4700:4700::1001#cloudflare-dns.com
+DNSOverTLS=yes
+LLMNR=no
+MulticastDNS=no
+EOF
+    else
+        cat > "${RESOLVED_CONF}" <<'EOF'
+# Gerado por wifi-privacidade (modo portal)
+[Resolve]
+DNSOverTLS=opportunistic
+LLMNR=no
+MulticastDNS=no
+EOF
+    fi
+    chmod 644 "${RESOLVED_CONF}"
+}
+
+escrever_sysctl_conf() {
+    cat > "${SYSCTL_CONF}" <<'EOF'
+# Gerado por wifi-privacidade
+net.ipv4.tcp_timestamps = 0
+net.ipv4.icmp_echo_ignore_all = 1
+net.ipv6.conf.all.use_tempaddr = 2
+net.ipv6.conf.default.use_tempaddr = 2
+EOF
+    chmod 644 "${SYSCTL_CONF}"
+    sysctl --system >/dev/null
+
+    local iface
+    for iface in $(listar_interfaces); do
+        sysctl -w "net.ipv6.conf.${iface}.use_tempaddr=2" >/dev/null 2>&1 || true
+    done
+}
+
+aplicar_protecoes_base() {
+    echo "Definindo hostname generico (localhost)..."
+    hostnamectl set-hostname localhost
+
+    echo "Desativando Avahi (mDNS)..."
+    systemctl disable --now avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
+    systemctl mask avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
+
+    if firewalld_ativo; then
+        echo "Alterando firewalld para a zona drop..."
+        firewall-cmd --set-default-zone=drop >/dev/null
+    else
+        echo "Aviso: firewalld nao esta ativo; ajuste de firewall ignorado."
+    fi
+
+    echo "Aplicando configuracoes de kernel (sysctl)..."
+    escrever_sysctl_conf
+}
+
+ativar() {
+    exigir_root "ativar"
+    salvar_estado_original
+
+    local active_wifi_uuid
+    active_wifi_uuid="$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}' || true)"
+
+    echo "Configurando NetworkManager..."
+    escrever_nm_conf "strict"
+
+    echo "Configurando systemd-resolved (DNS-over-TLS)..."
+    escrever_resolved_conf "strict"
+
+    aplicar_protecoes_base
+
+    echo "Reiniciando servicos de rede..."
+    systemctl restart NetworkManager
+    systemctl restart systemd-resolved
+
+    local iface
+    for iface in $(listar_interfaces); do
+        resolvectl revert "${iface}" >/dev/null 2>&1 || true
+    done
+
+    sleep 1
+    reconectar_wifi_se_ativo "${active_wifi_uuid}"
+
+    if resolvectl query --cache=no example.com >/dev/null 2>&1; then
+        echo "DNS criptografado respondendo normalmente."
+    else
+        echo "Aviso: teste de DNS nao respondeu (normal se estiver sem acesso a internet)."
+    fi
+
+    echo
+    mostrar_status
+}
+
+portal() {
+    exigir_root "portal"
+    salvar_estado_original
+
+    local active_wifi_uuid
+    active_wifi_uuid="$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}' || true)"
+
+    echo "Ativando modo portal (DNS da rede liberado temporariamente)..."
+    escrever_nm_conf "portal"
+    escrever_resolved_conf "portal"
+    aplicar_protecoes_base
+
+    systemctl restart systemd-resolved
+    systemctl restart NetworkManager
+    sleep 1
+    reconectar_wifi_se_ativo "${active_wifi_uuid}"
+
+    echo
+    echo "Modo portal ativado. Apos concluir o login no Wi-Fi, execute: sudo $0 ativar"
+}
+
+reverter() {
+    exigir_root "reverter"
+
+    local active_wifi_uuid
+    active_wifi_uuid="$(nmcli -t -f UUID,TYPE connection show --active 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1; exit}' || true)"
+
+    local orig_hostname orig_fw_zone orig_avahi_sock orig_avahi_svc
+    local orig_tcp_ts orig_icmp orig_v6_all orig_v6_def
+
+    orig_hostname="$(ler_estado ORIG_STATIC_HOSTNAME "")"
+    orig_fw_zone="$(ler_estado ORIG_FW_ZONE "FedoraWorkstation")"
+    orig_avahi_sock="$(ler_estado ORIG_AVAHI_SOCKET "enabled")"
+    orig_avahi_svc="$(ler_estado ORIG_AVAHI_SERVICE "enabled")"
+    orig_tcp_ts="$(ler_estado ORIG_TCP_TIMESTAMPS "1")"
+    orig_icmp="$(ler_estado ORIG_ICMP_IGNORE "0")"
+    orig_v6_all="$(ler_estado ORIG_IPV6_TEMP_ALL "0")"
+    orig_v6_def="$(ler_estado ORIG_IPV6_TEMP_DEFAULT "0")"
+
+    echo "Removendo configuracoes de privacidade..."
+    rm -f "${NM_CONF}" "${RESOLVED_CONF}" "${SYSCTL_CONF}"
+
+    hostnamectl set-hostname "${orig_hostname}"
+
+    systemctl unmask avahi-daemon.socket avahi-daemon.service >/dev/null 2>&1 || true
+    if [[ "${orig_avahi_sock}" == "enabled" ]]; then
+        systemctl enable --now avahi-daemon.socket >/dev/null 2>&1 || true
+    fi
+    if [[ "${orig_avahi_svc}" == "enabled" ]]; then
+        systemctl enable --now avahi-daemon.service >/dev/null 2>&1 || true
+    fi
+
+    if firewalld_ativo && [[ -n "${orig_fw_zone}" ]]; then
+        firewall-cmd --set-default-zone="${orig_fw_zone}" >/dev/null 2>&1 || true
+    fi
+
+    sysctl -w "net.ipv4.tcp_timestamps=${orig_tcp_ts}" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv4.icmp_echo_ignore_all=${orig_icmp}" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv6.conf.all.use_tempaddr=${orig_v6_all}" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv6.conf.default.use_tempaddr=${orig_v6_def}" >/dev/null 2>&1 || true
+
+    local iface
+    for iface in $(listar_interfaces); do
+        sysctl -w "net.ipv6.conf.${iface}.use_tempaddr=${orig_v6_def}" >/dev/null 2>&1 || true
+    done
+
+    rm -f "${STATE_FILE}"
+
+    echo "Reiniciando servicos de rede..."
+    systemctl restart systemd-resolved
+    systemctl restart NetworkManager
+    sleep 1
+    reconectar_wifi_se_ativo "${active_wifi_uuid}"
+
+    echo
+    mostrar_status
+}
+
+mostrar_status() {
+    echo "Status de privacidade no Wi-Fi:"
+
+    if [[ -f "${NM_CONF}" ]]; then
+        if grep -q '^dns=none' "${NM_CONF}"; then
+            echo "  NetworkManager : ativo (modo oculto)"
+        else
+            echo "  NetworkManager : modo portal (DNS da rede liberado)"
+        fi
+    else
+        echo "  NetworkManager : padrao do sistema"
+    fi
+
+    local wifi_dev
+    wifi_dev="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2=="wifi"{print $1; exit}' || true)"
+    if [[ -n "${wifi_dev}" ]]; then
+        local cur_mac perm_mac
+        cur_mac="$(cat "/sys/class/net/${wifi_dev}/address" 2>/dev/null || echo 'desconhecido')"
+        perm_mac="$(ethtool -P "${wifi_dev}" 2>/dev/null | grep -oE '([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}' | head -n1 || true)"
+        perm_mac="${perm_mac:-desconhecido}"
+        if [[ "${cur_mac}" != "${perm_mac}" && "${perm_mac}" != "desconhecido" ]]; then
+            echo "  MAC (${wifi_dev})     : ${cur_mac} (aleatorio)"
+        else
+            echo "  MAC (${wifi_dev})     : ${cur_mac}"
+        fi
+    fi
+
+    local hn
+    hn="$(hostname 2>/dev/null || echo 'desconhecido')"
+    echo "  Hostname       : ${hn}"
+
+    if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+        echo "  Avahi (mDNS)   : ativo"
+    else
+        echo "  Avahi (mDNS)   : desativado"
+    fi
+
+    local fw_zone
+    fw_zone="$(firewall-cmd --get-default-zone 2>/dev/null || echo 'indisponivel')"
+    echo "  Firewall       : zona ${fw_zone}"
+
+    local dot llmnr
+    dot="$(resolvectl status 2>/dev/null | grep -m1 'Protocols:' | grep -oE '([+-])?DNSOverTLS(=[a-z]+)?' || true)"
+    llmnr="$(resolvectl status 2>/dev/null | grep -m1 'Protocols:' | grep -oE '([+-])?LLMNR(=[a-z]+)?' || true)"
+    echo "  DNSOverTLS     : ${dot:-desconhecido}"
+    echo "  LLMNR          : ${llmnr:-desconhecido}"
+
+    local ts icmp ipv6p
+    ts="$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null || echo '?')"
+    icmp="$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || echo '?')"
+    ipv6p="$(sysctl -n net.ipv6.conf.default.use_tempaddr 2>/dev/null || echo '?')"
+    echo "  Kernel         : tcp_timestamps=${ts}, icmp_ignore=${icmp}, ipv6_tempaddr=${ipv6p}"
+}
+
+case "${1:-}" in
+    ativar)
+        ativar
+        ;;
+    portal)
+        portal
+        ;;
+    reverter)
+        reverter
+        ;;
+    status)
+        mostrar_status
+        ;;
+    *)
+        echo "Uso: $0 {ativar|portal|reverter|status}"
+        exit 1
+        ;;
+esac

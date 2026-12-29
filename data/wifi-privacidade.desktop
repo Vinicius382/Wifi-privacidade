@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Wi-Fi Privacidade
+Comment=Ativar ou desativar o modo oculto para Wi-Fi publico
+Exec=/usr/local/bin/wifi-privacidade-gui
+Icon=security-high
+Terminal=false
+Type=Application
+Categories=Settings;Security;
+Keywords=wifi;privacidade;mac;dns;firewall;rede;
+StartupNotify=true
+StartupWMClass=io.github.wifi_privacidade.App

@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Interface grafica GTK4/Libadwaita para o wifi-privacidade."""
+
+import os
+import re
+import subprocess
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
+
+NM_CONF = "/etc/NetworkManager/conf.d/99-wifi-privacy.conf"
+
+
+def resolve_backend_path() -> str:
+    installed = "/usr/local/bin/wifi-privacidade"
+    if os.path.isfile(installed):
+        return installed
+    sibling = os.path.join(os.path.dirname(os.path.realpath(__file__)), "wifi-privacidade")
+    return sibling
+
+
+SCRIPT_PATH = resolve_backend_path()
+
+
+def run_cmd(cmd: list[str]) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+
+def collect_status() -> dict:
+    if os.path.isfile(NM_CONF):
+        try:
+            with open(NM_CONF, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            mode = "ativo" if re.search(r"^dns=none\b", content, re.MULTILINE) else "portal"
+        except Exception:
+            mode = "ativo"
+    else:
+        mode = "normal"
+
+    wifi_dev = ""
+    for line in run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"]).splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[1] == "wifi":
+            wifi_dev = parts[0]
+            break
+
+    mac_ok = False
+    mac_desc = "Placa Wi-Fi nao encontrada"
+    if wifi_dev:
+        cur_mac = ""
+        try:
+            with open(f"/sys/class/net/{wifi_dev}/address", "r", encoding="utf-8") as fh:
+                cur_mac = fh.read().strip()
+        except Exception:
+            pass
+        perm_match = re.search(
+            r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}",
+            run_cmd(["ethtool", "-P", wifi_dev]),
+        )
+        perm_mac = perm_match.group(0) if perm_match else ""
+        if cur_mac and perm_mac and cur_mac.lower() != perm_mac.lower():
+            mac_ok = True
+            mac_desc = f"{cur_mac} (aleatorio)"
+        elif cur_mac:
+            mac_desc = f"{cur_mac} (padrao)"
+
+    hn = run_cmd(["hostname"]) or "desconhecido"
+    hn_ok = (hn == "localhost") and (mode != "normal")
+    hn_desc = (
+        "Oculto no DHCP e hostname generico (localhost)"
+        if hn_ok
+        else f"Hostname atual: {hn}"
+    )
+
+    try:
+        avahi_active = (
+            subprocess.run(
+                ["systemctl", "is-active", "--quiet", "avahi-daemon.service"],
+                capture_output=True,
+                timeout=5,
+            ).returncode
+            == 0
+        )
+    except Exception:
+        avahi_active = False
+
+    resolved_out = run_cmd(["resolvectl", "status"])
+    proto_line = ""
+    for line in resolved_out.splitlines():
+        if "Protocols:" in line:
+            proto_line = line
+            break
+    llmnr_off = "-LLMNR" in proto_line
+    local_ok = (not avahi_active) and llmnr_off
+    if local_ok:
+        local_desc = "Avahi e LLMNR desativados"
+    else:
+        ativos = []
+        if avahi_active:
+            ativos.append("Avahi")
+        if not llmnr_off:
+            ativos.append("LLMNR")
+        local_desc = f"Ativos: {', '.join(ativos)}"
+
+    fw_zone = run_cmd(["firewall-cmd", "--get-default-zone"]) or "indisponivel"
+    fw_ok = fw_zone == "drop"
+    fw_desc = (
+        "Zona drop (ignora conexoes de entrada e pings)"
+        if fw_ok
+        else f"Zona {fw_zone}"
+    )
+
+    dot_strict = "+DNSOverTLS" in proto_line
+    dot_opp = "DNSOverTLS=opportunistic" in proto_line
+    if dot_strict:
+        dns_ok = True
+        dns_desc = "Ativo (Quad9 / Cloudflare via TLS)"
+    elif dot_opp:
+        dns_ok = False
+        dns_desc = "Modo portal (DNS da rede liberado temporariamente)"
+    else:
+        dns_ok = False
+        dns_desc = "Inativo (usando DNS da rede)"
+
+    ts = run_cmd(["sysctl", "-n", "net.ipv4.tcp_timestamps"])
+    icmp = run_cmd(["sysctl", "-n", "net.ipv4.icmp_echo_ignore_all"])
+    ipv6p = run_cmd(["sysctl", "-n", "net.ipv6.conf.default.use_tempaddr"])
+    kernel_ok = ts == "0" and icmp == "1" and ipv6p == "2"
+    kernel_desc = (
+        "TCP timestamps desativado, ping ignorado e IPv6 temporario"
+        if kernel_ok
+        else "Configuracao padrao do kernel"
+    )
+
+    return {
+        "mode": mode,
+        "checks": [
+            ("Endereco MAC do Wi-Fi", mac_desc, mac_ok),
+            ("Nome do computador", hn_desc, hn_ok),
+            ("DNS criptografado", dns_desc, dns_ok),
+            ("Firewall", fw_desc, fw_ok),
+            ("Anuncios na rede local", local_desc, local_ok),
+            ("Protecoes de kernel", kernel_desc, kernel_ok),
+        ],
+    }
+
+
+class WifiPrivacyWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="Wi-Fi Privacidade")
+        self.set_default_size(520, 620)
+
+        self.busy = False
+        self.rows: list[tuple[Adw.ActionRow, Gtk.Image]] = []
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
+
+        toolbar_view = Adw.ToolbarView()
+        self.toast_overlay.set_child(toolbar_view)
+
+        header = Adw.HeaderBar()
+        toolbar_view.add_top_bar(header)
+
+        self.spinner = Gtk.Spinner()
+        header.pack_start(self.spinner)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Atualizar status")
+        refresh_btn.connect("clicked", lambda *_: self.refresh_status())
+        header.pack_end(refresh_btn)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        toolbar_view.set_content(scrolled)
+
+        clamp = Adw.Clamp(maximum_size=560)
+        clamp.set_margin_top(16)
+        clamp.set_margin_bottom(24)
+        clamp.set_margin_start(16)
+        clamp.set_margin_end(16)
+        scrolled.set_child(clamp)
+
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        clamp.set_child(main_box)
+
+        status_group = Adw.PreferencesGroup()
+        main_box.append(status_group)
+
+        self.mode_row = Adw.ActionRow(title="Verificando...", subtitle="")
+        self.mode_icon = Gtk.Image.new_from_icon_name("network-wireless-symbolic")
+        self.mode_icon.set_pixel_size(32)
+        self.mode_row.add_prefix(self.mode_icon)
+        status_group.add(self.mode_row)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        main_box.append(btn_box)
+
+        self.btn_ativar = Gtk.Button(label="Ativar — Modo Wi-Fi Publico")
+        self.btn_ativar.add_css_class("suggested-action")
+        self.btn_ativar.add_css_class("pill")
+        self.btn_ativar.set_size_request(-1, 44)
+        self.btn_ativar.connect("clicked", lambda *_: self.run_action("ativar"))
+        btn_box.append(self.btn_ativar)
+
+        self.btn_reverter = Gtk.Button(label="Desativar — Voltar ao Normal")
+        self.btn_reverter.add_css_class("pill")
+        self.btn_reverter.set_size_request(-1, 44)
+        self.btn_reverter.connect("clicked", lambda *_: self.run_action("reverter"))
+        btn_box.append(self.btn_reverter)
+
+        self.btn_portal = Gtk.Button(label="Liberar Tela de Login (Portal Captivo)")
+        self.btn_portal.add_css_class("flat")
+        self.btn_portal.connect("clicked", lambda *_: self.run_action("portal"))
+        btn_box.append(self.btn_portal)
+
+        details_group = Adw.PreferencesGroup(
+            title="Detalhes",
+            description="Ao trocar de modo, o sistema solicita a senha de administrador e reconecta o Wi-Fi ativo.",
+        )
+        main_box.append(details_group)
+
+        for _ in range(6):
+            row = Adw.ActionRow(title="", subtitle="")
+            icon = Gtk.Image.new_from_icon_name("emblem-ok-symbolic")
+            row.add_prefix(icon)
+            details_group.add(row)
+            self.rows.append((row, icon))
+
+        self.refresh_status()
+
+    def set_busy(self, busy: bool, message: str = ""):
+        self.busy = busy
+        self.btn_ativar.set_sensitive(not busy)
+        self.btn_reverter.set_sensitive(not busy)
+        self.btn_portal.set_sensitive(not busy)
+        if busy:
+            self.spinner.start()
+            if message:
+                self.mode_row.set_subtitle(message)
+        else:
+            self.spinner.stop()
+
+    def show_toast(self, text: str):
+        toast = Adw.Toast.new(text)
+        toast.set_timeout(4)
+        self.toast_overlay.add_toast(toast)
+
+    def refresh_status(self):
+        def worker():
+            data = collect_status()
+            GLib.idle_add(self._apply_status, data)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_status(self, data: dict):
+        if self.busy:
+            return False
+
+        mode = data["mode"]
+        if mode == "ativo":
+            self.mode_row.set_title("Modo Wi-Fi Publico ativo")
+            self.mode_row.set_subtitle("MAC aleatorio, sem hostname no DHCP, DNS criptografado e firewall em drop.")
+            self.mode_icon.set_from_icon_name("security-high-symbolic")
+            self.btn_ativar.remove_css_class("suggested-action")
+            self.btn_reverter.add_css_class("destructive-action")
+        elif mode == "portal":
+            self.mode_row.set_title("Modo Portal ativo")
+            self.mode_row.set_subtitle("DNS da rede liberado temporariamente para login. Depois, clique em Ativar.")
+            self.mode_icon.set_from_icon_name("security-medium-symbolic")
+            self.btn_ativar.add_css_class("suggested-action")
+            self.btn_reverter.remove_css_class("destructive-action")
+        else:
+            self.mode_row.set_title("Modo Normal")
+            self.mode_row.set_subtitle("Configuracao padrao do sistema.")
+            self.mode_icon.set_from_icon_name("security-low-symbolic")
+            self.btn_ativar.add_css_class("suggested-action")
+            self.btn_reverter.remove_css_class("destructive-action")
+
+        for (row, icon), (title, desc, ok) in zip(self.rows, data["checks"]):
+            row.set_title(title)
+            row.set_subtitle(desc)
+            icon.remove_css_class("success")
+            icon.remove_css_class("warning")
+            if ok:
+                icon.set_from_icon_name("emblem-ok-symbolic")
+                icon.add_css_class("success")
+            else:
+                icon.set_from_icon_name("dialog-information-symbolic")
+                icon.add_css_class("warning")
+        return False
+
+    def run_action(self, action: str):
+        if self.busy:
+            return
+
+        labels = {
+            "ativar": "Ativando modo Wi-Fi publico...",
+            "reverter": "Restaurando configuracoes padrao...",
+            "portal": "Liberando DNS para portal captivo...",
+        }
+        self.set_busy(True, labels.get(action, "Aplicando..."))
+
+        def worker():
+            try:
+                res = subprocess.run(
+                    ["pkexec", SCRIPT_PATH, action],
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                code = res.returncode
+                err = (res.stderr or res.stdout or "").strip()
+            except Exception as exc:
+                code = 1
+                err = str(exc)
+
+            GLib.idle_add(self._on_action_done, action, code, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_action_done(self, action: str, code: int, err: str):
+        self.set_busy(False)
+        self.refresh_status()
+
+        if code == 0:
+            msgs = {
+                "ativar": "Modo Wi-Fi publico ativado.",
+                "reverter": "Configuracoes padrao restauradas.",
+                "portal": "Modo portal ativado.",
+            }
+            self.show_toast(msgs.get(action, "Concluido."))
+        elif code in (126, 127):
+            self.show_toast("Acao cancelada.")
+        else:
+            first_line = err.splitlines()[-1] if err else "erro desconhecido"
+            self.show_toast(f"Erro ao aplicar: {first_line[:80]}")
+        return False
+
+
+class WifiPrivacyApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.wifi_privacidade.App")
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = WifiPrivacyWindow(self)
+        win.present()
+
+
+def main():
+    app = WifiPrivacyApp()
+    raise SystemExit(app.run(None))
+
+
+if __name__ == "__main__":
+    main()
