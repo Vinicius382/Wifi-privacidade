@@ -39,8 +39,8 @@ O script de terminal funciona de forma independente, mesmo sem a interface grafi
 ## Instalacao
 
 ```bash
-git clone https://github.com/Vinicius382/wifi-privacidade.git
-cd wifi-privacidade
+git clone https://github.com/Vinicius382/Wifi-privacidade.git
+cd Wifi-privacidade
 sudo ./install.sh
 ```
 
